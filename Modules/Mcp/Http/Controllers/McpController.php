@@ -1,0 +1,121 @@
+<?php
+
+namespace Modules\Mcp\Http\Controllers;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\Request;
+use Modules\Mcp\Services\McpToolRegistry;
+
+/**
+ * MCP "Streamable HTTP" transport (spec 2025-03-26), JSON-only: every
+ * request gets a plain JSON-RPC response body, no SSE stream. That's a
+ * conformant subset of the transport and avoids running a long-lived
+ * connection inside PHP-FPM.
+ */
+class McpController extends Controller
+{
+    const PROTOCOL_VERSION = '2025-03-26';
+
+    public function handle(Request $request)
+    {
+        $payload = json_decode($request->getContent(), true);
+
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            return response()->json($this->error(null, -32700, 'Parse error'));
+        }
+
+        if (empty($payload) || !is_array($payload)) {
+            return response()->json($this->error(null, -32600, 'Invalid Request'));
+        }
+
+        $isBatch = array_keys($payload) === range(0, count($payload) - 1) && isset($payload[0]);
+
+        if ($isBatch) {
+            $responses = [];
+            foreach ($payload as $message) {
+                $r = $this->dispatch($message, $request);
+                if ($r !== null) {
+                    $responses[] = $r;
+                }
+            }
+
+            return empty($responses) ? response('', 202) : response()->json($responses);
+        }
+
+        $response = $this->dispatch($payload, $request);
+
+        return $response === null ? response('', 202) : response()->json($response);
+    }
+
+    protected function dispatch($msg, Request $request)
+    {
+        if (!is_array($msg)) {
+            return $this->error(null, -32600, 'Invalid Request');
+        }
+
+        $isNotification = !array_key_exists('id', $msg);
+        $id = $isNotification ? null : $msg['id'];
+        $method = $msg['method'] ?? null;
+        $params = $msg['params'] ?? [];
+
+        if (($msg['jsonrpc'] ?? null) !== '2.0' || !$method) {
+            return $isNotification ? null : $this->error($id, -32600, 'Invalid Request');
+        }
+
+        try {
+            switch ($method) {
+                case 'initialize':
+                    return $this->result($id, [
+                        'protocolVersion' => self::PROTOCOL_VERSION,
+                        'capabilities' => ['tools' => new \stdClass()],
+                        'serverInfo' => ['name' => 'freescout-mcp', 'version' => '1.0.0'],
+                    ]);
+
+                case 'notifications/initialized':
+                case 'notifications/cancelled':
+                    return null;
+
+                case 'ping':
+                    return $this->result($id, new \stdClass());
+
+                case 'tools/list':
+                    return $this->result($id, ['tools' => McpToolRegistry::definitions()]);
+
+                case 'tools/call':
+                    if ($isNotification) {
+                        return null;
+                    }
+                    $name = $params['name'] ?? null;
+                    $arguments = $params['arguments'] ?? [];
+                    if (!$name) {
+                        return $this->error($id, -32602, 'Missing tool name');
+                    }
+
+                    $user = $request->attributes->get('mcp_user');
+                    try {
+                        $toolResult = McpToolRegistry::call($name, $arguments, $user);
+                    } catch (\InvalidArgumentException $e) {
+                        return $this->error($id, -32602, $e->getMessage());
+                    }
+
+                    return $this->result($id, $toolResult);
+
+                default:
+                    return $isNotification ? null : $this->error($id, -32601, 'Method not found: '.$method);
+            }
+        } catch (\Throwable $e) {
+            \Log::error('[MCP] '.$e->getMessage(), ['exception' => $e]);
+            return $isNotification ? null : $this->error($id, -32603, 'Internal error');
+        }
+    }
+
+    protected function result($id, $result)
+    {
+        return ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result];
+    }
+
+    protected function error($id, $code, $message)
+    {
+        return ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => $code, 'message' => $message]];
+    }
+}

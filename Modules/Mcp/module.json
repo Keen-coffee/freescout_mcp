@@ -1,0 +1,19 @@
+{
+    "name": "Mcp",
+    "alias": "mcp",
+    "description": "Exposes FreeScout conversations to AI assistants (Claude, ChatGPT, etc.) via a Model Context Protocol (MCP) server.",
+    "keywords": [
+        "mcp",
+        "ai",
+        "claude",
+        "chatgpt",
+        "automation"
+    ],
+    "version": "1.0.0",
+    "priority": 0,
+    "providers": [
+        "Modules\\Mcp\\Providers\\McpServiceProvider"
+    ],
+    "aliases": {},
+    "files": []
+}

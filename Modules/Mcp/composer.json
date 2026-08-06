@@ -1,0 +1,14 @@
+{
+    "name": "freescout/mcp",
+    "description": "MCP (Model Context Protocol) server module for FreeScout - lets Claude, ChatGPT and other MCP-capable AI assistants read, create, reply to, tag, move and assign FreeScout conversations.",
+    "type": "freescout-module",
+    "license": "AGPL-3.0",
+    "require": {
+        "php": ">=7.1.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Modules\\Mcp\\": ""
+        }
+    }
+}
