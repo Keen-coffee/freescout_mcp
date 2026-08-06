@@ -8,8 +8,6 @@ use Modules\Mcp\Http\Middleware\McpAuthenticate;
 
 class McpServiceProvider extends ServiceProvider
 {
-    protected $moduleName = 'Mcp';
-
     protected $moduleNameLower = 'mcp';
 
     public function boot()
@@ -28,22 +26,31 @@ class McpServiceProvider extends ServiceProvider
         //
     }
 
+    protected function modulePath($relative = '')
+    {
+        // Computed from this file's own location rather than the
+        // module_path() helper: its (name, subpath) signature isn't
+        // consistent across nwidart/laravel-modules versions, and silently
+        // dropping the subpath makes require() target a directory instead
+        // of a file.
+        return dirname(__DIR__).($relative !== '' ? '/'.ltrim($relative, '/') : '');
+    }
+
     protected function registerConfig()
     {
         $this->mergeConfigFrom(
-            module_path($this->moduleName, 'Config/config.php'), $this->moduleNameLower
+            $this->modulePath('Config/config.php'), $this->moduleNameLower
         );
     }
 
     protected function registerViews()
     {
-        $sourcePath = module_path($this->moduleName, 'Resources/views');
-        $this->loadViewsFrom($sourcePath, $this->moduleNameLower);
+        $this->loadViewsFrom($this->modulePath('Resources/views'), $this->moduleNameLower);
     }
 
     protected function registerMigrations()
     {
-        $this->loadMigrationsFrom(module_path($this->moduleName, 'Database/Migrations'));
+        $this->loadMigrationsFrom($this->modulePath('Database/Migrations'));
     }
 
     protected function registerMiddleware()
