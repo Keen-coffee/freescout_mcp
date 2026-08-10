@@ -1,0 +1,19 @@
+{
+    "Add Tag(s)": "הוסף תג(ים)",
+    "Are you sure you want to delete this tag?": "האם אתה בטוח שאתה רוצה למחוק את התגית הזו?",
+    "Color": "צבע",
+    "Contains": "מכיל",
+    "Does not contain": "לא מכיל",
+    "Edit Tag": "עריכת תג",
+    "Is equal to": "שווה ל",
+    "Matches regex pattern": "תואם את תבנית ה-regex",
+    "Remove Tag": "הסר תגית",
+    "Remove Tag(s)": "הסר תג\/יות",
+    "Tag": "תג",
+    "Tag deleted": "התגית נמחקה",
+    "Tag with such name already exists": "תג עם שם כזה כבר קיים",
+    "Tag(s)": "תג\/יות",
+    "Tags": "תגיות",
+    "Unknown action": "פעולה לא מוכרת",
+    "Unknown error occurred": "אירעה שגיאה לא ידועה"
+}

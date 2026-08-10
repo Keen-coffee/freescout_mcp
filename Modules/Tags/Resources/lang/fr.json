@@ -1,0 +1,17 @@
+{
+    "Add Tag(s)": "Ajouter des étiquettes",
+    "Are you sure you want to delete this tag?": "Voulez-vous vraiment supprimer cette étiquette ?",
+    "Color": "Couleur",
+    "Contains": "Contient",
+    "Does not contain": "Ne contient pas",
+    "Edit Tag": "Modifier l’étiquette",
+    "Is equal to": "Est égal à",
+    "Matches regex pattern": "Correspond au motif regex",
+    "Remove Tag": "Supprimer l’étiquette",
+    "Remove Tag(s)": "Supprimer des étiquettes",
+    "Tag": "Étiquette",
+    "Tag deleted": "Étiquette supprimée",
+    "Tag with such name already exists": "Une étiquette avec ce nom existe déjà",
+    "Tag(s)": "Étiquette(s)",
+    "Tags": "Étiquettes"
+}

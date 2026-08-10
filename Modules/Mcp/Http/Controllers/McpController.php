@@ -33,7 +33,7 @@ class McpController extends Controller
         if ($isBatch) {
             $responses = [];
             foreach ($payload as $message) {
-                $r = $this->dispatch($message, $request);
+                $r = $this->dispatchMessage($message, $request);
                 if ($r !== null) {
                     $responses[] = $r;
                 }
@@ -42,12 +42,12 @@ class McpController extends Controller
             return empty($responses) ? response('', 202) : response()->json($responses);
         }
 
-        $response = $this->dispatch($payload, $request);
+        $response = $this->dispatchMessage($payload, $request);
 
         return $response === null ? response('', 202) : response()->json($response);
     }
 
-    protected function dispatch($msg, Request $request)
+    protected function dispatchMessage($msg, Request $request)
     {
         if (!is_array($msg)) {
             return $this->error(null, -32600, 'Invalid Request');

@@ -51,8 +51,8 @@
                     <td>{{ $token->created_at->format('Y-m-d') }}</td>
                     <td>
                         <form method="POST" action="{{ route('mcp.settings.tokens.destroy', $token->id) }}" onsubmit="return confirm('{{ __('Revoke this token?') }}');" style="display:inline;">
-                            @csrf
-                            @method('DELETE')
+                            {{ csrf_field() }}
+                            {{ method_field('DELETE') }}
                             <button type="submit" class="btn btn-xs btn-danger">{{ __('Revoke') }}</button>
                         </form>
                     </td>
@@ -67,7 +67,7 @@
 
     <h4>{{ __('Create new token') }}</h4>
     <form method="POST" action="{{ route('mcp.settings.tokens.store') }}" class="form-inline">
-        @csrf
+        {{ csrf_field() }}
         <div class="form-group">
             <label>{{ __('Name') }}</label>
             <input type="text" name="name" class="form-control" placeholder="{{ __('e.g. Claude Desktop') }}" required>

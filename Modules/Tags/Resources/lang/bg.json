@@ -1,0 +1,17 @@
+{
+    "Add Tag(s)": "Добави таг(ове)",
+    "Are you sure you want to delete this tag?": "Сигурни ли сте, че искате да изтриете този таг?",
+    "Color": "Цвят",
+    "Contains": "Съдържа",
+    "Does not contain": "Не съдържа",
+    "Edit Tag": "Редактирай таг",
+    "Is equal to": "Равно на",
+    "Matches regex pattern": "Съвпада с regex шаблон",
+    "Remove Tag": "Премахни таг",
+    "Remove Tag(s)": "Премахни таг(ове)",
+    "Tag": "Таг",
+    "Tag deleted": "Тагът е изтрит",
+    "Tag with such name already exists": "Таг с такова име вече съществува",
+    "Tag(s)": "Таг(ове)",
+    "Tags": "Тагове"
+}

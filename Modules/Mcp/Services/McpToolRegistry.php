@@ -18,6 +18,8 @@ use App\User;
  */
 class McpToolRegistry
 {
+    const TAG_CLASS = 'Modules\Tags\Entities\Tag';
+
     private static $statusMap = [
         'active' => Conversation::STATUS_ACTIVE,
         'pending' => Conversation::STATUS_PENDING,
@@ -61,7 +63,7 @@ class McpToolRegistry
             ],
             [
                 'name' => 'get_conversation',
-                'description' => 'Get full details of a conversation (ticket), including its message/note history.',
+                'description' => 'Get full details of a conversation (ticket), including its message/note history and current tags (if the Tags module is installed).',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
@@ -173,6 +175,16 @@ class McpToolRegistry
                 ],
             ],
             [
+                'name' => 'has_new_tickets',
+                'description' => 'Very fast true/false check for whether any unassigned AND untagged open tickets exist. Intended to be polled cheaply to decide whether a deeper look (list_conversations) is needed, or whether it is safe to wait until the next check.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'mailbox_id' => ['type' => 'integer', 'description' => 'Restrict the check to one mailbox. Omit to check across every mailbox the acting user can access.'],
+                    ],
+                ],
+            ],
+            [
                 'name' => 'list_users',
                 'description' => 'List active FreeScout users, optionally restricted to those with access to a mailbox (useful for choosing an assignee).',
                 'inputSchema' => [
@@ -210,6 +222,8 @@ class McpToolRegistry
                 return self::tagConversation($arguments, $actingUser, true);
             case 'untag_conversation':
                 return self::tagConversation($arguments, $actingUser, false);
+            case 'has_new_tickets':
+                return self::hasNewTickets($arguments, $actingUser);
             case 'list_users':
                 return self::listUsers($arguments, $actingUser);
             default:
@@ -286,6 +300,44 @@ class McpToolRegistry
             'total' => $total,
             'conversations' => $data,
         ]);
+    }
+
+    /**
+     * Existence-only check (no counting, no row hydration) so it stays cheap
+     * enough to poll frequently. Unassigned = user_id null; untagged = no row
+     * in the Tags module's conversation_tag pivot (if that module isn't
+     * installed, every conversation is treated as untagged).
+     */
+    private static function hasNewTickets(array $args, User $user)
+    {
+        $mailboxId = isset($args['mailbox_id']) ? (int) $args['mailbox_id'] : null;
+
+        if ($mailboxId) {
+            if (!$user->hasAccessToMailbox($mailboxId)) {
+                return self::errorResult('You do not have access to this mailbox');
+            }
+            $mailboxIds = [$mailboxId];
+        } else {
+            $mailboxIds = $user->mailboxesIdsCanView();
+            if (empty($mailboxIds)) {
+                return self::textResult(['has_new_tickets' => false]);
+            }
+        }
+
+        $q = Conversation::whereIn('mailbox_id', $mailboxIds)
+            ->where('state', Conversation::STATE_PUBLISHED)
+            ->where('status', '!=', Conversation::STATUS_CLOSED)
+            ->where('status', '!=', Conversation::STATUS_SPAM)
+            ->whereNull('user_id');
+
+        if (self::tagsModuleAvailable()) {
+            $q->whereNotExists(function ($query) {
+                $query->from('conversation_tag')
+                    ->whereColumn('conversation_tag.conversation_id', 'conversations.id');
+            });
+        }
+
+        return self::textResult(['has_new_tickets' => $q->exists()]);
     }
 
     private static function getConversation(array $args, User $user)
@@ -539,9 +591,11 @@ class McpToolRegistry
     }
 
     /**
-     * FreeScout core has no Tag model - tags are provided (if at all) by a
-     * separate, optional Tags module. We degrade gracefully rather than
-     * assuming a schema we can't verify.
+     * FreeScout core has no Tag model - tags are provided (if at all) by the
+     * separate, optional Tags module. That module doesn't put a `tags()`
+     * relation on Conversation at all (checked against its actual source);
+     * reads/writes go through Modules\Tags\Entities\Tag's static helpers
+     * (conversationTags(), attachByName(), detachByName()) instead.
      */
     private static function tagConversation(array $args, User $actingUser, $attach)
     {
@@ -559,21 +613,22 @@ class McpToolRegistry
             return self::errorResult('You do not have access to this mailbox');
         }
 
-        if (!method_exists($c, 'tags')) {
+        if (!self::tagsModuleAvailable()) {
             return self::errorResult('Tagging is not available: the FreeScout Tags module does not appear to be installed on this instance.');
         }
 
         try {
-            if ($attach) {
-                foreach ($tags as $tagName) {
-                    $c->tags()->firstOrCreate(['name' => $tagName]);
+            $tagClass = self::TAG_CLASS;
+
+            foreach ($tags as $tagName) {
+                if ($attach) {
+                    $tagClass::attachByName($tagName, $c->id);
+                } else {
+                    $tagClass::detachByName($tagName, $c->id);
                 }
-            } else {
-                $ids = $c->tags()->whereIn('name', $tags)->pluck('id');
-                $c->tags()->detach($ids);
             }
 
-            return self::textResult(['conversation_id' => $c->id, 'tags' => $c->tags()->pluck('name')->values()->all()]);
+            return self::textResult(['conversation_id' => $c->id, 'tags' => self::conversationTagNames($c)]);
         } catch (\Throwable $e) {
             return self::errorResult('Tagging failed: the installed Tags module has a different API than expected ('.$e->getMessage().').');
         }
@@ -626,9 +681,22 @@ class McpToolRegistry
                 'name' => trim($c->user->first_name.' '.$c->user->last_name),
             ] : null,
             'preview' => $c->preview,
+            'tags' => self::tagsModuleAvailable() ? self::conversationTagNames($c) : null,
             'created_at' => optional($c->created_at)->toIso8601String(),
             'last_reply_at' => optional($c->last_reply_at)->toIso8601String(),
         ];
+    }
+
+    private static function tagsModuleAvailable()
+    {
+        return class_exists(self::TAG_CLASS);
+    }
+
+    private static function conversationTagNames(Conversation $c)
+    {
+        $tagClass = self::TAG_CLASS;
+
+        return $tagClass::conversationTags($c)->pluck('name')->values()->all();
     }
 
     private static function statusToConst($name)
