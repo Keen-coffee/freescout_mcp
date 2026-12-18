@@ -5,6 +5,7 @@ namespace Modules\Mcp\Providers;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Modules\Mcp\Http\Middleware\McpAuthenticate;
+use Modules\Mcp\Http\Middleware\McpThrottle;
 
 class McpServiceProvider extends ServiceProvider
 {
@@ -56,6 +57,7 @@ class McpServiceProvider extends ServiceProvider
     protected function registerMiddleware()
     {
         $this->app['router']->aliasMiddleware('mcp.auth', McpAuthenticate::class);
+        $this->app['router']->aliasMiddleware('mcp.throttle', McpThrottle::class);
     }
 
     /**
@@ -67,8 +69,21 @@ class McpServiceProvider extends ServiceProvider
      */
     protected function registerMcpRoute()
     {
-        Route::group(['middleware' => ['open', 'mcp.auth']], function () {
+        Route::group(['middleware' => ['open', 'mcp.throttle:240,1', 'mcp.auth']], function () {
             Route::post('mcp', ['uses' => 'Modules\Mcp\Http\Controllers\McpController@handle'])->name('mcp.handle');
+        });
+        $oauth = 'Modules\Mcp\Http\Controllers\OAuthController@';
+        Route::group(['middleware' => ['open']], function () use ($oauth) {
+            Route::get('.well-known/oauth-protected-resource', $oauth.'resource');
+            Route::get('.well-known/oauth-protected-resource/mcp', $oauth.'resource');
+            Route::get('.well-known/oauth-authorization-server', $oauth.'metadata');
+            Route::post('mcp/oauth/register', $oauth.'register')->middleware('mcp.throttle:20,1');
+            Route::post('mcp/oauth/token', $oauth.'token')->middleware('mcp.throttle:120,1');
+            Route::post('mcp/oauth/revoke', $oauth.'revoke')->middleware('mcp.throttle:120,1');
+        });
+        Route::group(['middleware' => ['web', 'auth']], function () use ($oauth) {
+            Route::get('mcp/oauth/authorize', $oauth.'authorizeClient');
+            Route::post('mcp/oauth/authorize', $oauth.'consent')->name('mcp.consent');
         });
     }
 
