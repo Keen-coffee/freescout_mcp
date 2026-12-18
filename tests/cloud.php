@@ -53,10 +53,14 @@ namespace {
     $app->instance(Illuminate\Contracts\Routing\ResponseFactory::class, new class {
         public function json(...$args) { return new Illuminate\Http\JsonResponse(...$args); }
         public function make(...$args) { return new Illuminate\Http\Response(...$args); }
-        public function view($view, $data) { return $this->json($data); }
-    });
-    $app->instance('redirect', new class {
-        public function away($url) { return new Illuminate\Http\RedirectResponse($url); }
+        public function view($view, $data) {
+            if ($view === 'mcp::handoff') {
+                $compiler = new Illuminate\View\Compilers\BladeCompiler(new Illuminate\Filesystem\Filesystem, sys_get_temp_dir());
+                $engine = new Illuminate\View\Engines\CompilerEngine($compiler);
+                return $this->make($engine->get(dirname(__DIR__).'/Modules/Mcp/Resources/views/handoff.blade.php', $data));
+            }
+            return $this->json($data);
+        }
     });
     $app->instance('auth', new class {
         public function setUser($user) {}
@@ -106,8 +110,18 @@ namespace {
         'state' => 'test', 'code_challenge_method' => 'S256',
         'code_challenge' => rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=')];
     $nonce = $oauth->authorizeClient($web('GET', $params))->getData()->nonce;
-    $res = $oauth->consent($web('POST', ['nonce' => $nonce, 'decision' => 'allow', 'mailbox_ids' => [1]]));
-    parse_str(parse_url($res->getTargetUrl(), PHP_URL_QUERY), $callback);
+    $allow = ['nonce' => $nonce, 'decision' => 'allow'];
+    check($oauth->consent($web('POST', $allow))->getData()->missingMailbox, 'retry missing mailbox');
+    $allow['mailbox_ids'] = [1];
+    $res = $oauth->consent($web('POST', $allow));
+    $doc = new DOMDocument;
+    $doc->loadHTML($res->getContent());
+    $url = $doc->getElementsByTagName('a')->item(0)->getAttribute('href');
+    check($res->status() === 200 && !$res->headers->has('Location')
+        && strpos($url, $redirect.'?') === 0
+        && strpos($res->getContent(), 'content="0; url='.e($url).'"') !== false, 'local handoff and matching fallback');
+    check($oauth->consent($web('POST', $allow))->status() === 400, 'no repeat approval');
+    parse_str(parse_url($url, PHP_URL_QUERY), $callback);
     check($callback['state'] === 'test' && $callback['iss'] === 'https://example.org', 'consent and issuer');
     function rpc($token, $method = 'tools/list', $params = []) {
         $r = Request::create('/mcp', 'POST', [], [], [], ['HTTP_AUTHORIZATION' => 'Bearer '.$token],

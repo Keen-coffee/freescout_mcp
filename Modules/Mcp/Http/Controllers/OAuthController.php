@@ -128,24 +128,35 @@ class OAuthController extends Controller
             'client' => $client->id, 'uri' => $client->redirect_uri, 'state' => $state,
             'challenge' => $challenge, 'resource' => $resource,
         ]);
-        $name = $this->clientName($client->redirect_uri);
+        return $this->consentPage($user, $nonce, $client->redirect_uri);
+    }
+
+    private function consentPage($user, $nonce, $uri, $missingMailbox = false)
+    {
+        $name = $this->clientName($uri);
         $mailboxes = Mailbox::whereIn('id', $user->mailboxesIdsCanView())->get();
-        return response()->view('mcp::consent', compact('nonce', 'name', 'mailboxes', 'user'))
+        return response()->view('mcp::consent', compact('nonce', 'name', 'mailboxes', 'user', 'missingMailbox'))
             ->header('Cache-Control', 'no-store')->header('Referrer-Policy', 'no-referrer')
             ->header('X-Frame-Options', 'DENY');
     }
 
     public function consent(Request $request)
     {
-        $grant = $request->session()->pull('mcp_consent');
+        $grant = $request->session()->get('mcp_consent');
         $user = $request->user();
-        abort_unless($this->eligible($user) && $grant && $grant['expires'] > time()
-            && $grant['user'] === $user->id && $grant['nonce'] === $request->input('nonce')
-            && $grant['resource'] === self::issuer().'/mcp', 403);
+        abort_unless($this->eligible($user), 403);
+        if (!$grant || $grant['expires'] <= time() || $grant['user'] !== $user->id
+            || $grant['nonce'] !== $request->input('nonce')
+            || $grant['resource'] !== self::issuer().'/mcp' || !$this->clientName($grant['uri'])) {
+            return response('This connection request expired or was already submitted. Close this window and start a new connection from your assistant.', 400);
+        }
         $params = ['state' => $grant['state'], 'iss' => self::issuer()];
         if ($request->input('decision') === 'allow') {
             $ids = $request->input('mailbox_ids');
             $scopes = $request->input('scopes', []);
+            if (!$ids) {
+                return $this->consentPage($user, $grant['nonce'], $grant['uri'], true);
+            }
             abort_unless(is_array($ids) && $ids && is_array($scopes)
                 && !array_diff($ids, $user->mailboxesIdsCanView())
                 && !array_diff($scopes, array_keys(McpToken::PERMISSIONS)), 400);
@@ -161,7 +172,13 @@ class OAuthController extends Controller
         } else {
             $params['error'] = 'access_denied';
         }
-        return redirect()->away($grant['uri'].'?'.http_build_query($params, '', '&', PHP_QUERY_RFC3986))
+        $request->session()->forget('mcp_consent');
+        // FreeScout's form-action 'self' can block cross-origin redirects after
+        // POST. Finish the POST locally and navigate from a fresh document.
+        $callback = $grant['uri'].'?'.http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        $name = $this->clientName($grant['uri']);
+        return response()->view('mcp::handoff', compact('callback', 'name'))
+            ->header('Content-Security-Policy', "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             ->header('Cache-Control', 'no-store')->header('Referrer-Policy', 'no-referrer');
     }
 
