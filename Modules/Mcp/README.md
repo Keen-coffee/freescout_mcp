@@ -13,36 +13,95 @@ taken through it (replies, status changes, assignments) go through the same
 model methods the FreeScout web UI uses, so notifications and outgoing
 emails behave the same way they would if a user did it by hand.
 
-## Install
+## Install or upgrade to 1.1
 
-1. Copy the `Mcp` folder into your FreeScout installation's `Modules/`
-   directory, so you have `Modules/Mcp/module.json`.
-2. In FreeScout, go to **Manage > Modules** and activate **Mcp**. This runs
-   the module's migration, creating the `mcp_tokens` table.
-3. Go to **Manage > MCP Server**, and create a token:
-   - **Name**: a label for the client, e.g. "Claude".
-   - **Acting as**: the FreeScout user whose permissions and mailbox access
-     the token will use. All actions taken via this token (replies,
-     assignments, etc.) are attributed to this user.
-4. Copy the generated token — it is only shown once.
+1. Back up the database and module. Copy `Modules/Mcp` into the FreeScout
+   installation. On first install activate **Mcp** under **Manage → Modules**.
+2. For an upgrade, run these commands as the FreeScout service user from the
+   installation root before reopening access:
 
-## Connect a client
+   ```sh
+   php artisan module:migrate Mcp --force
+   php artisan cache:clear
+   php artisan config:clear
+   php artisan route:clear
+   php artisan view:clear
+   ```
 
-The server is reachable at:
+3. In **Manage → MCP Server**, replace and revoke legacy tokens. They retain
+   full tool access under the acting user's permissions and have no expiration.
+   Rolling back the migration deletes scoped credentials to avoid widening access.
 
+## Cloud deployment
+
+Use a dedicated HTTPS hostname at the domain root. Set FreeScout's `APP_URL`
+to that exact origin, for example `https://support.example.com`. Configure a
+trusted certificate, HTTPS-only access, correct proxy IP handling and secure
+session cookies. Forward `Authorization` (Bearer and Basic), `MCP-Protocol-Version`
+and `Origin`. Route the following paths to FreeScout without caching, browser
+challenges or proxy login redirects. The consent page uses FreeScout's own
+login, session and CSRF protection.
+
+```text
+GET  /.well-known/oauth-protected-resource
+GET  /.well-known/oauth-protected-resource/mcp
+GET  /.well-known/oauth-authorization-server
+POST /mcp/oauth/register
+GET, POST /mcp/oauth/authorize
+POST /mcp/oauth/token
+POST /mcp/oauth/revoke
+POST /mcp
 ```
-POST https://your-freescout-domain/mcp
-Authorization: Bearer <token>
+
+Some web servers intercept `/.well-known/` for certificate challenges. Route
+the OAuth paths above explicitly. Test externally before connecting:
+
+```sh
+base=https://support.example.com
+curl -i "$base/.well-known/oauth-protected-resource/mcp"
+curl -i "$base/.well-known/oauth-authorization-server"
+curl -i -X POST "$base/mcp" -H 'Content-Type: application/json' -d '{}'
 ```
 
-It implements the MCP [Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)
-(JSON responses only, no SSE stream).
+Expect two JSON `200` responses with the correct public URLs, then `401` with
+`WWW-Authenticate: Bearer resource_metadata=...`. A browser GET to `/mcp`
+can return `405`; this server uses JSON Streamable HTTP without SSE.
+Supported protocol revisions: 2025-03-26, 2025-06-18 and 2025-11-25.
 
-- **Claude.ai / Claude Desktop**: Settings → Connectors → Add custom
-  connector, using the URL above and the token as a bearer credential.
-- **Clients that only support local (stdio) MCP servers**: run a bridge such
-  as [`mcp-remote`](https://www.npmjs.com/package/mcp-remote), pointing it at
-  the URL/token above.
+## Connect ChatGPT or Claude
+
+- [ChatGPT](https://developers.openai.com/api/docs/guides/custom-mcp-server):
+  add a custom MCP server using `https://support.example.com/mcp`, OAuth
+  and dynamic client registration (DCR). Leave manual credentials empty.
+  The advertised issuer identification supports the stable callback
+  `https://chatgpt.com/connector_platform_oauth_redirect`. If ChatGPT shows
+  `https://chatgpt.com/connector/oauth/<callback_id>`, set `MCP_CHATGPT_CALLBACK`
+  in FreeScout's `.env` to that exact URL, clear config and register again.
+- [Claude](https://support.claude.com/en/articles/11175166): add a custom web
+  connector at the same URL, choose OAuth and automatic registration (DCR).
+  The accepted callback is `https://claude.ai/api/mcp/auth_callback`.
+
+Sign in to FreeScout, select a test mailbox and start with only ticket reading.
+Ask the assistant to list mailboxes and read a test ticket. Confirm that no
+other mailboxes, notes or write tools are visible. Reconnect to change grants.
+Only admins can authorize OAuth by default. Set `MCP_ALLOW_STAFF_OAUTH=true`
+and clear config to let active staff grant access within their permissions.
+Enable this only if staff are authorized to share customer data with these services.
+
+OAuth uses authorization codes with S256 PKCE, a single `/mcp` audience,
+one-hour access tokens and rotating refresh tokens with a 90-day grant lifetime.
+`mcp` and `offline_access` are connector scopes. FreeScout applies finer tool
+and mailbox permissions on every request. Administrators can revoke a grant
+under **Manage → MCP Server**. Registration accepts one exact callback per
+client and supports `none`, `client_secret_basic` and `client_secret_post`.
+
+### Manual bearer credentials
+
+For Claude or other clients that accept headers, create a token in **Manage →
+MCP Server**. Select the acting user, mailboxes, access and expiration (1–365
+days). Copy the token once and use `Authorization: Bearer <token>`. For Claude's
+API key option select **Authorization: Bearer** and paste only the token. Everyone
+using a shared credential acts as the same FreeScout user.
 
 ## Tools
 
@@ -50,7 +109,8 @@ It implements the MCP [Streamable HTTP transport](https://modelcontextprotocol.i
 |---|---|
 | `list_mailboxes` | Mailboxes the acting user can access. |
 | `list_conversations` | List/search conversations in a mailbox (folder, status, subject query, pagination). |
-| `get_conversation` | Full conversation detail, including thread/message history. |
+| `get_conversation` | Published messages, newest first; `page` and `per_page` (default 20, max 50). Notes require explicit permission. |
+| `has_new_tickets` | Check for unassigned and untagged open tickets in accessible mailboxes. |
 | `create_conversation` | Create a new ticket to a customer email. |
 | `reply_to_conversation` | Reply to the customer (sends a real email). |
 | `add_note` | Add an internal note (not sent to the customer). |
@@ -58,17 +118,19 @@ It implements the MCP [Streamable HTTP transport](https://modelcontextprotocol.i
 | `move_conversation` | Move a conversation to a different mailbox. |
 | `change_status` | Set status: active, pending, closed, spam. |
 | `tag_conversation` / `untag_conversation` | Requires the separate FreeScout Tags module; returns a clear error if it isn't installed. |
-| `list_users` | Active users, optionally scoped to a mailbox (for picking an assignee). |
+| `list_users` | Active staff belonging to permitted mailboxes. |
 
 ## Notes / limitations
 
-- FreeScout core ships no built-in API-key auth and no `Tag` model —
-  both are addressed above (module-issued tokens; graceful tagging
-  fallback). If you install the official Tags module, tagging works as long
-  as it exposes a `tags()` relation on `Conversation`.
-- Every tool call enforces the acting user's real mailbox access
-  (`User::hasAccessToMailbox()`), so a token can only be used against
-  mailboxes that user is a member of (or all mailboxes, if that user is an
-  admin).
-- Built and tested against FreeScout `master` (Laravel 5.5, PHP >= 7.1) as
-  of 2026-08.
+- Keep client confirmation enabled for writes. Ticket content is untrusted.
+  Identical sends by the same user to the same target are blocked for five
+  minutes, including after an uncertain failure. Check delivery before retrying.
+- Tool name, user ID, connection ID and outcome go to the application log.
+  Use a persistent shared cache for rate limits (120 requests per connection,
+  240 per user and per IP each minute; registration 20 per IP each minute).
+- The Tags module is optional. The integration uses `Tag::conversationTags`,
+  `attachByName` and `detachByName`.
+- From the repository root run `php tests/cloud.php /path/to/vendor/autoload.php`
+  with Laravel 5.5, PHP 7.4 and PDO SQLite in an isolated environment. The
+  tests use an in-memory database and stand-ins for FreeScout models. Test
+  real connector login and email delivery separately in staging.

@@ -11,7 +11,8 @@
 
     <div class="well">
         <strong>{{ __('Endpoint') }}:</strong> <code>{{ url('/mcp') }}</code><br>
-        <strong>{{ __('Auth') }}:</strong> {{ __('HTTP header') }} <code>Authorization: Bearer &lt;token&gt;</code>
+        <strong>{{ __('Auth') }}:</strong> OAuth with automatic registration (ChatGPT or Claude), or <code>Authorization: Bearer &lt;token&gt;</code> (Claude).
+        <p>OAuth is available to {{ config('mcp.allow_staff_oauth') ? 'active staff' : 'administrators only' }}. Each user selects mailboxes and permissions when connecting.</p>
     </div>
 
     @if ($newToken)
@@ -39,6 +40,7 @@
                 <th>{{ __('Acting as user') }}</th>
                 <th>{{ __('Last used') }}</th>
                 <th>{{ __('Created') }}</th>
+                <th>Access / expiration</th>
                 <th></th>
             </tr>
         </thead>
@@ -50,6 +52,15 @@
                     <td>{{ $token->last_used_at ? $token->last_used_at->diffForHumans() : __('never') }}</td>
                     <td>{{ $token->created_at->format('Y-m-d') }}</td>
                     <td>
+                        @if ($token->scopes === null)
+                            Legacy: full access, no expiration. Replace and revoke.
+                        @else
+                            {{ implode(', ', $token->scopes) }}<br>
+                            Mailbox IDs: {{ implode(', ', $token->mailbox_ids) }}<br>
+                            {{ $token->challenge ? 'Pending until' : 'Expires' }}: {{ $token->refresh_until ?: $token->expires_at }}
+                        @endif
+                    </td>
+                    <td>
                         <form method="POST" action="{{ route('mcp.settings.tokens.destroy', $token->id) }}" onsubmit="return confirm('{{ __('Revoke this token?') }}');" style="display:inline;">
                             {{ csrf_field() }}
                             {{ method_field('DELETE') }}
@@ -59,7 +70,7 @@
                 </tr>
             @empty
                 <tr>
-                    <td colspan="5" class="text-muted">{{ __('No tokens yet.') }}</td>
+                    <td colspan="6" class="text-muted">{{ __('No tokens yet.') }}</td>
                 </tr>
             @endforelse
         </tbody>
@@ -80,6 +91,8 @@
                 @endforeach
             </select>
         </div>
+        <label>Days until expiration <input type="number" name="days" min="1" max="365" value="90" required></label>
+        @include('mcp::permissions')
         <button type="submit" class="btn btn-primary">{{ __('Create token') }}</button>
     </form>
 </div>

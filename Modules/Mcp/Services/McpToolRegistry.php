@@ -7,6 +7,8 @@ use App\Customer;
 use App\Mailbox;
 use App\Thread;
 use App\User;
+use Modules\Mcp\Entities\McpToken;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Tool definitions (JSON Schema) and implementations for the FreeScout MCP
@@ -34,9 +36,19 @@ class McpToolRegistry
         Thread::TYPE_LINEITEM => 'lineitem',
     ];
 
-    public static function definitions()
+    const SCOPES = [
+        'list_mailboxes' => 'tickets:read', 'list_conversations' => 'tickets:read',
+        'get_conversation' => 'tickets:read', 'has_new_tickets' => 'tickets:read',
+        'list_users' => 'users:read', 'create_conversation' => 'tickets:create',
+        'reply_to_conversation' => 'tickets:reply', 'add_note' => 'notes:write',
+        'assign_conversation' => 'tickets:write', 'move_conversation' => 'tickets:write',
+        'change_status' => 'tickets:write', 'tag_conversation' => 'tags:write',
+        'untag_conversation' => 'tags:write',
+    ];
+
+    public static function definitions(McpToken $token)
     {
-        return [
+        $tools = [
             [
                 'name' => 'list_mailboxes',
                 'description' => 'List the mailboxes the authenticated MCP user can access.',
@@ -63,18 +75,20 @@ class McpToolRegistry
             ],
             [
                 'name' => 'get_conversation',
-                'description' => 'Get full details of a conversation (ticket), including its message/note history and current tags (if the Tags module is installed).',
+                'description' => 'Get ticket details and one page of messages, newest first. Includes internal notes only when permitted.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
                         'id' => ['type' => 'integer', 'description' => 'Conversation ID.'],
+                        'page' => ['type' => 'integer', 'minimum' => 1],
+                        'per_page' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50],
                     ],
                     'required' => ['id'],
                 ],
             ],
             [
                 'name' => 'create_conversation',
-                'description' => 'Create a new conversation (ticket) in a mailbox, addressed to a customer email, with an initial message from the acting user.',
+                'description' => 'Create a ticket and send a real customer email. Confirm the recipient and message first.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
@@ -186,7 +200,7 @@ class McpToolRegistry
             ],
             [
                 'name' => 'list_users',
-                'description' => 'List active FreeScout users, optionally restricted to those with access to a mailbox (useful for choosing an assignee).',
+                'description' => 'List active staff in accessible mailboxes, optionally filtered to one mailbox.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
@@ -195,45 +209,115 @@ class McpToolRegistry
                 ],
             ],
         ];
+        $visible = [];
+        foreach ($tools as $tool) {
+            $scope = self::SCOPES[$tool['name']];
+            if (!$token->allows($scope)) {
+                continue;
+            }
+            $send = in_array($scope, ['tickets:create', 'tickets:reply'], true);
+            $tool['annotations'] = [
+                'readOnlyHint' => in_array($scope, ['tickets:read', 'users:read'], true),
+                'destructiveHint' => $send || $scope === 'tickets:write' || $tool['name'] === 'untag_conversation',
+                'openWorldHint' => $send,
+            ];
+            $visible[] = $tool;
+        }
+        return $visible;
     }
 
-    public static function call($name, array $arguments, User $actingUser)
+    private static function validateArguments($schema, $args)
     {
+        $properties = (array) $schema['properties'];
+        if (array_diff($schema['required'] ?? [], array_keys($args)) || array_diff_key($args, $properties)) {
+            throw new \InvalidArgumentException('Missing or unknown argument');
+        }
+        foreach ($args as $key => $value) {
+            $rule = $properties[$key];
+            $type = $value === null ? 'null' : gettype($value);
+            if (!in_array($type, (array) $rule['type'], true)
+                || (isset($rule['enum']) && !in_array($value, $rule['enum'], true))
+                || (is_int($value) && ($value < 1 || $value > ($rule['maximum'] ?? 4294967295)))
+                || (is_array($value) && (count($value) > 50 || array_filter($value, 'is_string') !== $value))
+                || ($key === 'customer_email' && !filter_var($value, FILTER_VALIDATE_EMAIL))) {
+                throw new \InvalidArgumentException('Invalid argument: '.$key);
+            }
+        }
+    }
+
+    private static function reserveSend($user, $name, $args)
+    {
+        $target = $args['conversation_id'] ?? [$args['mailbox_id'], strtolower(trim($args['customer_email'])), trim($args['subject'])];
+        $key = hash('sha256', json_encode([$user->id, $name, $target, trim($args['body'])]));
+        DB::table('mcp_sends')->where('expires_at', '<=', now())->delete();
+        try {
+            DB::table('mcp_sends')->insert(['fingerprint' => $key, 'expires_at' => now()->addMinutes(5)]);
+            return true;
+        } catch (\Illuminate\Database\QueryException $e) {
+            if (DB::table('mcp_sends')->where('fingerprint', $key)->exists()) {
+                return false;
+            }
+            throw $e;
+        }
+    }
+
+    public static function call($name, array $arguments, User $actingUser, McpToken $token)
+    {
+        $tools = array_column(self::definitions($token), null, 'name');
+        if (!isset($tools[$name])) {
+            throw new \InvalidArgumentException('Unknown or unauthorized tool');
+        }
+        self::validateArguments($tools[$name]['inputSchema'], $arguments);
+        $ids = $token->mailboxIds($actingUser);
+        if (isset($arguments['mailbox_id']) && !in_array($arguments['mailbox_id'], $ids)) {
+            return self::errorResult('Mailbox unavailable');
+        }
+        if (isset($arguments['conversation_id']) || isset($arguments['id'])) {
+            $conversation = Conversation::whereIn('mailbox_id', $ids)
+                ->where('state', Conversation::STATE_PUBLISHED)
+                ->find($arguments['conversation_id'] ?? $arguments['id']);
+            if (!$conversation || !$actingUser->can($name === 'get_conversation' ? 'view' : 'update', $conversation)) {
+                return self::errorResult('Conversation unavailable');
+            }
+        }
+        if (in_array($name, ['create_conversation', 'reply_to_conversation'], true)
+            && !self::reserveSend($actingUser, $name, $arguments)) {
+            return self::errorResult('Duplicate send blocked. Check the ticket before trying again.');
+        }
         switch ($name) {
             case 'list_mailboxes':
-                return self::listMailboxes($actingUser);
+                return self::listMailboxes($ids);
             case 'list_conversations':
                 return self::listConversations($arguments, $actingUser);
             case 'get_conversation':
-                return self::getConversation($arguments, $actingUser);
+                return self::getConversation($arguments, $actingUser, $token, $conversation);
             case 'create_conversation':
                 return self::createConversation($arguments, $actingUser);
             case 'reply_to_conversation':
-                return self::replyToConversation($arguments, $actingUser);
+                return self::replyToConversation($arguments, $actingUser, $conversation);
             case 'add_note':
-                return self::addNote($arguments, $actingUser);
+                return self::addNote($arguments, $actingUser, $conversation);
             case 'assign_conversation':
-                return self::assignConversation($arguments, $actingUser);
+                return self::assignConversation($arguments, $actingUser, $conversation);
             case 'move_conversation':
-                return self::moveConversation($arguments, $actingUser);
+                return self::moveConversation($arguments, $actingUser, $conversation);
             case 'change_status':
-                return self::changeStatus($arguments, $actingUser);
+                return self::changeStatus($arguments, $actingUser, $conversation);
             case 'tag_conversation':
-                return self::tagConversation($arguments, $actingUser, true);
+                return self::tagConversation($arguments, $actingUser, true, $conversation);
             case 'untag_conversation':
-                return self::tagConversation($arguments, $actingUser, false);
+                return self::tagConversation($arguments, $actingUser, false, $conversation);
             case 'has_new_tickets':
-                return self::hasNewTickets($arguments, $actingUser);
+                return self::hasNewTickets($arguments, $actingUser, $ids);
             case 'list_users':
-                return self::listUsers($arguments, $actingUser);
+                return self::listUsers($arguments, $ids);
             default:
                 throw new \InvalidArgumentException("Unknown tool: {$name}");
         }
     }
 
-    private static function listMailboxes(User $user)
+    private static function listMailboxes($ids)
     {
-        $ids = $user->mailboxesIdsCanView();
         $mailboxes = Mailbox::whereIn('id', $ids)->orderBy('name')->get(['id', 'name', 'email']);
 
         $data = $mailboxes->map(function (Mailbox $m) {
@@ -254,6 +338,11 @@ class McpToolRegistry
         }
 
         $q = Conversation::where('mailbox_id', $mailboxId)->where('state', Conversation::STATE_PUBLISHED);
+        if ($user->canSeeOnlyAssignedConversations()) {
+            $q->where(function ($query) use ($user) {
+                $query->where('user_id', $user->id)->orWhere('created_by_user_id', $user->id);
+            });
+        }
 
         $folder = $args['folder'] ?? null;
         if ($folder === 'mine') {
@@ -308,7 +397,7 @@ class McpToolRegistry
      * in the Tags module's conversation_tag pivot (if that module isn't
      * installed, every conversation is treated as untagged).
      */
-    private static function hasNewTickets(array $args, User $user)
+    private static function hasNewTickets(array $args, User $user, $mailboxIds)
     {
         $mailboxId = isset($args['mailbox_id']) ? (int) $args['mailbox_id'] : null;
 
@@ -318,7 +407,6 @@ class McpToolRegistry
             }
             $mailboxIds = [$mailboxId];
         } else {
-            $mailboxIds = $user->mailboxesIdsCanView();
             if (empty($mailboxIds)) {
                 return self::textResult(['has_new_tickets' => false]);
             }
@@ -329,6 +417,9 @@ class McpToolRegistry
             ->where('status', '!=', Conversation::STATUS_CLOSED)
             ->where('status', '!=', Conversation::STATUS_SPAM)
             ->whereNull('user_id');
+        if ($user->canSeeOnlyAssignedConversations()) {
+            $q->where('created_by_user_id', $user->id);
+        }
 
         if (self::tagsModuleAvailable()) {
             $q->whereNotExists(function ($query) {
@@ -340,25 +431,22 @@ class McpToolRegistry
         return self::textResult(['has_new_tickets' => $q->exists()]);
     }
 
-    private static function getConversation(array $args, User $user)
+    private static function getConversation(array $args, User $user, McpToken $token, Conversation $c)
     {
         $id = (int) ($args['id'] ?? 0);
         if (!$id) {
             return self::errorResult('id is required');
         }
 
-        $c = Conversation::with(['customer', 'user', 'mailbox'])->find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
+        $page = $args['page'] ?? 1;
+        $limit = $args['per_page'] ?? 20;
+        $types = [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE];
+        if ($token->allows('notes:read')) {
+            $types[] = Thread::TYPE_NOTE;
         }
-        if (!$user->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
-        }
-
-        $threads = $c->threads()->orderBy('created_at')->get()
-            ->filter(function (Thread $t) {
-                return $t->state !== Thread::STATE_HIDDEN && $t->state !== Thread::STATE_DRAFT;
-            })
+        $rows = $c->threads()->where('state', Thread::STATE_PUBLISHED)->whereIn('type', $types)
+            ->orderByDesc('created_at')->orderByDesc('id')->skip(($page - 1) * $limit)->take($limit + 1)->get();
+        $threads = $rows->take($limit)
             ->map(function (Thread $t) {
                 return [
                     'id' => $t->id,
@@ -373,6 +461,8 @@ class McpToolRegistry
 
         $data = self::summarize($c);
         $data['threads'] = $threads;
+        $data['page'] = $page;
+        $data['has_more'] = count($rows) > $limit;
 
         return self::textResult($data);
     }
@@ -447,20 +537,12 @@ class McpToolRegistry
         return self::textResult(self::summarize($result['conversation']->fresh(['customer', 'user'])));
     }
 
-    private static function replyToConversation(array $args, User $user)
+    private static function replyToConversation(array $args, User $user, Conversation $c)
     {
         $id = (int) ($args['conversation_id'] ?? 0);
         $body = $args['body'] ?? '';
         if (!$id || !$body) {
             return self::errorResult('conversation_id and body are required');
-        }
-
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$user->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
         }
 
         $data = [
@@ -484,20 +566,12 @@ class McpToolRegistry
         return self::textResult(self::summarize($c->fresh(['customer', 'user'])) + ['thread_id' => $thread->id]);
     }
 
-    private static function addNote(array $args, User $user)
+    private static function addNote(array $args, User $user, Conversation $c)
     {
         $id = (int) ($args['conversation_id'] ?? 0);
         $body = $args['body'] ?? '';
         if (!$id || !$body) {
             return self::errorResult('conversation_id and body are required');
-        }
-
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$user->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
         }
 
         $thread = Thread::createExtended([
@@ -513,17 +587,8 @@ class McpToolRegistry
         return self::textResult(self::summarize($c->fresh(['customer', 'user'])) + ['thread_id' => $thread->id]);
     }
 
-    private static function assignConversation(array $args, User $actingUser)
+    private static function assignConversation(array $args, User $actingUser, Conversation $c)
     {
-        $id = (int) ($args['conversation_id'] ?? 0);
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$actingUser->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
-        }
-
         $userId = (array_key_exists('user_id', $args) && $args['user_id'] !== null)
             ? (int) $args['user_id']
             : Conversation::USER_UNASSIGNED;
@@ -543,18 +608,9 @@ class McpToolRegistry
         return self::textResult(self::summarize($c->fresh(['customer', 'user'])));
     }
 
-    private static function moveConversation(array $args, User $actingUser)
+    private static function moveConversation(array $args, User $actingUser, Conversation $c)
     {
-        $id = (int) ($args['conversation_id'] ?? 0);
         $targetMailboxId = (int) ($args['mailbox_id'] ?? 0);
-
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$actingUser->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
-        }
         if (!$actingUser->hasAccessToMailbox($targetMailboxId)) {
             return self::errorResult('You do not have access to the target mailbox');
         }
@@ -569,20 +625,11 @@ class McpToolRegistry
         return self::textResult(self::summarize($c->fresh(['customer', 'user'])));
     }
 
-    private static function changeStatus(array $args, User $actingUser)
+    private static function changeStatus(array $args, User $actingUser, Conversation $c)
     {
-        $id = (int) ($args['conversation_id'] ?? 0);
         $statusConst = self::statusToConst($args['status'] ?? null);
         if (!$statusConst) {
             return self::errorResult('status must be one of: '.implode(', ', array_keys(self::$statusMap)));
-        }
-
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$actingUser->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
         }
 
         $c->changeStatus($statusConst, $actingUser);
@@ -597,20 +644,12 @@ class McpToolRegistry
      * reads/writes go through Modules\Tags\Entities\Tag's static helpers
      * (conversationTags(), attachByName(), detachByName()) instead.
      */
-    private static function tagConversation(array $args, User $actingUser, $attach)
+    private static function tagConversation(array $args, User $actingUser, $attach, Conversation $c)
     {
         $id = (int) ($args['conversation_id'] ?? 0);
         $tags = $args['tags'] ?? [];
         if (!$id || empty($tags)) {
             return self::errorResult('conversation_id and tags are required');
-        }
-
-        $c = Conversation::find($id);
-        if (!$c) {
-            return self::errorResult('Conversation not found');
-        }
-        if (!$actingUser->hasAccessToMailbox($c->mailbox_id)) {
-            return self::errorResult('You do not have access to this mailbox');
         }
 
         if (!self::tagsModuleAvailable()) {
@@ -630,26 +669,16 @@ class McpToolRegistry
 
             return self::textResult(['conversation_id' => $c->id, 'tags' => self::conversationTagNames($c)]);
         } catch (\Throwable $e) {
-            return self::errorResult('Tagging failed: the installed Tags module has a different API than expected ('.$e->getMessage().').');
+            return self::errorResult('Tagging failed. Check the installed Tags module.');
         }
     }
 
-    private static function listUsers(array $args, User $actingUser)
+    private static function listUsers(array $args, $ids)
     {
-        $mailboxId = isset($args['mailbox_id']) ? (int) $args['mailbox_id'] : null;
-
-        if ($mailboxId) {
-            if (!$actingUser->hasAccessToMailbox($mailboxId)) {
-                return self::errorResult('You do not have access to this mailbox');
-            }
-            $mailbox = Mailbox::find($mailboxId);
-            if (!$mailbox) {
-                return self::errorResult('Mailbox not found');
-            }
-            $users = $mailbox->users()->where('users.status', User::STATUS_ACTIVE)->get();
-        } else {
-            $users = User::where('status', User::STATUS_ACTIVE)->get();
-        }
+        $mailboxes = isset($args['mailbox_id']) ? [$args['mailbox_id']] : $ids;
+        $users = User::where('status', User::STATUS_ACTIVE)->whereHas('mailboxes', function ($query) use ($mailboxes) {
+            $query->whereIn('mailboxes.id', $mailboxes);
+        })->get();
 
         $data = $users->map(function (User $u) {
             return [
@@ -680,7 +709,6 @@ class McpToolRegistry
                 'id' => $c->user->id,
                 'name' => trim($c->user->first_name.' '.$c->user->last_name),
             ] : null,
-            'preview' => $c->preview,
             'tags' => self::tagsModuleAvailable() ? self::conversationTagNames($c) : null,
             'created_at' => optional($c->created_at)->toIso8601String(),
             'last_reply_at' => optional($c->last_reply_at)->toIso8601String(),
